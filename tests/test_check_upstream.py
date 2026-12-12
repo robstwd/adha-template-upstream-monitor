@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
@@ -77,7 +78,11 @@ class CheckUpstreamTests(unittest.TestCase):
     def tearDown(self) -> None:
         check_upstream.safe_rmtree(self.temp_dir)
 
-    def _make_config(self, baseline: str | None = None) -> check_upstream.SyncConfig:
+    def _make_config(
+        self,
+        baseline: str | None = None,
+        issue_assignees: tuple[str, ...] = ("robstwd",),
+    ) -> check_upstream.SyncConfig:
         return check_upstream.SyncConfig(
             upstream_repo="HL7/ig-template-base2",
             upstream_branch="main",
@@ -86,6 +91,7 @@ class CheckUpstreamTests(unittest.TestCase):
             downstream_branch="main",
             watched_dir="includes",
             issue_label="upstream-sync",
+            issue_assignees=issue_assignees,
         )
 
     def test_detects_direct_override_modification(self) -> None:
@@ -216,6 +222,117 @@ class CheckUpstreamTests(unittest.TestCase):
         self.assertLessEqual(len(report), 2500)
         self.assertTrue(report.startswith(f"<!-- upstream-sync:base={self.baseline}:head={result.upstream_head}:fingerprint={result.fingerprint} -->"))
         self.assertIn("Report truncated", report)
+
+    def test_load_config_parses_issue_assignees_variants(self) -> None:
+        base_payload = {
+            "upstream_repo": "HL7/ig-template-base2",
+            "baseline_commit": self.baseline,
+        }
+
+        cfg_list = self.temp_dir / "cfg-list.json"
+        cfg_list.write_text(
+            json.dumps({**base_payload, "issue_assignees": [" robstwd ", "", "alice"]}),
+            encoding="utf-8",
+        )
+        self.assertEqual(check_upstream.load_config(cfg_list).issue_assignees, ("robstwd", "alice"))
+
+        cfg_str = self.temp_dir / "cfg-str.json"
+        cfg_str.write_text(
+            json.dumps({**base_payload, "issue_assignees": " robstwd "}),
+            encoding="utf-8",
+        )
+        self.assertEqual(check_upstream.load_config(cfg_str).issue_assignees, ("robstwd",))
+
+        cfg_default = self.temp_dir / "cfg-default.json"
+        cfg_default.write_text(json.dumps(base_payload), encoding="utf-8")
+        self.assertEqual(check_upstream.load_config(cfg_default).issue_assignees, ())
+
+    def test_generates_one_file_issue_per_impacted_target_with_assignees(self) -> None:
+        head = _write_and_commit(
+            self.upstream,
+            {
+                "includes/fragment-pagebegin.html": "<div>base-begin</div>\n<div>v2</div>\n",
+                "includes/fragment-header.html": "<header>base-header-v2</header>\n",
+            },
+            "Update two overridden includes",
+        )
+
+        result = check_upstream.analyze_upstream_delta(self._make_config(), self.downstream, self.upstream)
+
+        self.assertEqual(result.issue_assignees, ["robstwd"])
+        self.assertEqual(len(result.file_issues), 2)
+
+        by_key = {issue.file_key: issue for issue in result.file_issues}
+        self.assertEqual(
+            sorted(by_key.keys()),
+            ["includes/fragment-header.html", "includes/fragment-pagebegin.html"],
+        )
+
+        pagebegin_issue = by_key["includes/fragment-pagebegin.html"]
+        self.assertIn("includes/fragment-pagebegin.html", pagebegin_issue.title)
+        self.assertIn(f"{self.baseline[:7]}..{head[:7]}", pagebegin_issue.title)
+        self.assertTrue(
+            pagebegin_issue.body.startswith(
+                f"<!-- upstream-sync:file=includes/fragment-pagebegin.html:base={self.baseline}:head={head}:fingerprint={pagebegin_issue.fingerprint} -->"
+            )
+        )
+        self.assertIn("Update two overridden includes", pagebegin_issue.body)
+        self.assertIn("+<div>v2</div>", pagebegin_issue.body)
+
+    def test_file_fingerprint_ignores_unrelated_head_commits_but_updates_on_target_change(self) -> None:
+        _write_and_commit(
+            self.upstream,
+            {"includes/fragment-pagebegin.html": "<div>base-begin</div>\n<div>step-1</div>\n"},
+            "Change pagebegin step 1",
+        )
+        first = check_upstream.analyze_upstream_delta(self._make_config(), self.downstream, self.upstream)
+        fp_first = first.file_issues[0].fingerprint
+
+        # Unrelated upstream commit advancing HEAD should NOT alter fragment-pagebegin's fingerprint.
+        _write_and_commit(
+            self.upstream,
+            {"includes/fragment-pageTable.html": "<table>unrelated</table>\n"},
+            "Unrelated pageTable change",
+        )
+        second = check_upstream.analyze_upstream_delta(self._make_config(), self.downstream, self.upstream)
+        self.assertEqual(second.file_issues[0].fingerprint, fp_first)
+
+        # A subsequent commit touching fragment-pagebegin SHOULD update its fingerprint.
+        _write_and_commit(
+            self.upstream,
+            {"includes/fragment-pagebegin.html": "<div>base-begin</div>\n<div>step-2</div>\n"},
+            "Change pagebegin step 2",
+        )
+        third = check_upstream.analyze_upstream_delta(self._make_config(), self.downstream, self.upstream)
+        self.assertNotEqual(third.file_issues[0].fingerprint, fp_first)
+
+    def test_render_file_issue_markdown_truncation_preserves_marker(self) -> None:
+        big_lines = "\n".join(f"<p>Line {i:04d} with extra content for diff sizing</p>" for i in range(400)) + "\n"
+        _write_and_commit(
+            self.upstream,
+            {"includes/fragment-pagebegin.html": big_lines},
+            "Large change to fragment-pagebegin",
+        )
+
+        result = check_upstream.analyze_upstream_delta(self._make_config(), self.downstream, self.upstream)
+        item = result.impacted_overrides[0]
+        issue = result.file_issues[0]
+        rendered = check_upstream.render_file_issue_markdown(
+            result,
+            item,
+            issue.file_key,
+            issue.fingerprint,
+            max_diff_chars=1500,
+            max_total_chars=2500,
+        )
+
+        self.assertLessEqual(len(rendered), 2500)
+        self.assertTrue(
+            rendered.startswith(
+                f"<!-- upstream-sync:file=includes/fragment-pagebegin.html:base={self.baseline}:head={result.upstream_head}:fingerprint={issue.fingerprint} -->"
+            )
+        )
+        self.assertIn("Report truncated", rendered)
 
 
 if __name__ == "__main__":

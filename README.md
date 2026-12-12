@@ -12,28 +12,32 @@ The check script dynamically discovers all files under `includes/` in the downst
 
 ## Repository Layout
 
-- `.github/upstream-sync.json` — Upstream/downstream repos, `baseline_commit`, `watched_dir`, and issue label.
-- `.github/workflows/upstream-monitor.yml` — Weekly GitHub Action (`0 22 * * 0` UTC, Monday 08:00 AEST / 09:00 AEDT) + manual `workflow_dispatch`.
-- `scripts/check_upstream.py` — Pure Python 3 standard-library script using `git` directly (produces Markdown report + structured JSON).
+- `.github/upstream-sync.json` — Upstream/downstream repos, `baseline_commit`, `watched_dir`, `issue_label`, and `issue_assignees` (defaults to `["robstwd"]`).
+- `.github/workflows/upstream-monitor.yml` — Nightly GitHub Action (`0 14 * * *` UTC, midnight Brisbane AEST) + manual `workflow_dispatch`.
+- `scripts/check_upstream.py` — Pure Python 3 standard-library script using `git` directly (produces Markdown report, per-file issue payloads, and structured JSON).
 - `tests/test_check_upstream.py` — Offline `unittest` suite using temporary local Git repositories.
+
+## How Issue Tracking Works
+
+Whenever upstream changes affect one or more tracked 1:1 files under `includes/`, the workflow opens (or updates) **one GitHub Issue per impacted target file**, labelled `upstream-sync` and assigned to the users in `issue_assignees` (`robstwd`). Each issue includes the target file path, upstream commit history, and unified diff.
 
 ## Quick Start on GitHub (`robstwd`)
 
-1. Create an empty repository named `adha-template-upstream-monitor` under `https://github.com/robstwd` (do not initialize with README/license).
-2. Push this local repository:
+1. Push the latest commit on `main`:
    ```powershell
-   git push -u origin main
+   git push origin main
    ```
-3. In GitHub, open **Actions → Monitor Upstream HL7 IG Template → Run workflow**:
-   - Use **`dry_run: true`** first if you want to inspect the Job Summary and uploaded `upstream-sync-report` artifact without opening a GitHub Issue.
-   - Run with **`dry_run: false`** (the default) to test creating/updating the single `upstream-sync` tracking Issue.
+2. In GitHub, open **Actions → Monitor Upstream HL7 IG Template → Run workflow**:
+   - To trigger an immediate test issue against a known upstream change, enter `277831234d34254526a433fe91b8bc1a6c7c62a6` as **`baseline_commit`**.
+   - Use **`dry_run: true`** first if you want to inspect the Job Summary and uploaded `upstream-sync-report` artifact without creating GitHub Issues.
+   - Run with **`dry_run: false`** (the default) to create the per-file `upstream-sync` issue assigned to `robstwd`.
 
 ## Updating the Baseline After Reconciling Changes
 
 Once you have reviewed and incorporated the upstream changes into `AuDigitalHealth/adha-template-base`:
 
 1. Update `"baseline_commit"` in `.github/upstream-sync.json` to the new upstream `HEAD` SHA shown in the tracking Issue (and push to `main`).
-2. On the next scheduled or manual workflow run (when no further 1:1 changes remain), the workflow automatically posts a resolution comment and closes the open tracking Issue.
+2. On the next scheduled or manual workflow run (without a `baseline_commit` override), any resolved per-file issue is automatically commented on and closed.
 
 ## Moving Into `AuDigitalHealth/adha-template-base`
 

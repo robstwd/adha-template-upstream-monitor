@@ -57,7 +57,7 @@ jobs:
             upstream-result.json
           retention-days: 30
 
-      - name: Create or update tracking issue
+      - name: Create or update per-file tracking issues
         if: ${{ !inputs.dry_run }}
         uses: actions/github-script@v7
         env:
@@ -67,8 +67,10 @@ jobs:
             const fs = require("fs");
 
             const result = JSON.parse(fs.readFileSync("upstream-result.json", "utf8"));
-            const report = fs.readFileSync("upstream-report.md", "utf8");
             const labelName = result.issue_label || "upstream-sync";
+            const assignees = Array.isArray(result.issue_assignees)
+              ? result.issue_assignees.filter(Boolean)
+              : [];
             const { owner, repo } = context.repo;
 
             // Ensure tracking label exists before querying or creating issues.
@@ -95,96 +97,104 @@ jobs:
               labels: labelName,
               sort: "updated",
               direction: "desc",
-              per_page: 50,
+              per_page: 100,
             });
-            const trackingIssue = openIssues.find((issue) => !issue.pull_request);
 
-            const markerRegex = /<!--\s*upstream-sync:base=([0-9a-f]+):head=([0-9a-f]+):fingerprint=([0-9a-f]+)\s*-->/i;
-            const existingMatch = trackingIssue && trackingIssue.body ? trackingIssue.body.match(markerRegex) : null;
-            const existingMarker = existingMatch
-              ? {
-                  base: existingMatch[1],
-                  head: existingMatch[2],
-                  fingerprint: existingMatch[3],
-                }
-              : null;
+            const markerRegex = /<!--\s*upstream-sync:file=([^\s:]+):base=([0-9a-f]+):head=([0-9a-f]+):fingerprint=([0-9a-f]+)\s*-->/i;
+            const openByFile = new Map();
+            for (const issue of openIssues) {
+              if (issue.pull_request || !issue.body) continue;
+              const match = issue.body.match(markerRegex);
+              if (!match) continue;
+              const fileKey = match[1];
+              if (!openByFile.has(fileKey)) {
+                openByFile.set(fileKey, {
+                  issue,
+                  marker: {
+                    file: fileKey,
+                    base: match[2],
+                    head: match[3],
+                    fingerprint: match[4],
+                  },
+                });
+              }
+            }
 
             const baseShort = result.baseline_commit.slice(0, 7);
             const headShort = result.upstream_head.slice(0, 7);
             const baselineOverride = (process.env.INPUT_BASELINE || "").trim();
+            const fileIssues = Array.isArray(result.file_issues) ? result.file_issues : [];
+            const activeKeys = new Set(fileIssues.map((fi) => fi.file_key));
 
-            if (result.has_changes) {
-              const count = result.impacted_overrides.length;
-              const title = `Upstream template updates detected (${count} file(s) in ${result.watched_dir}/) — ${baseShort}..${headShort}`;
+            for (const fileIssue of fileIssues) {
+              const existing = openByFile.get(fileIssue.file_key);
 
-              if (!trackingIssue) {
+              if (!existing) {
                 const created = await github.rest.issues.create({
                   owner,
                   repo,
-                  title,
-                  body: report,
+                  title: fileIssue.title,
+                  body: fileIssue.body,
                   labels: [labelName],
+                  assignees,
                 });
-                core.info(`Created tracking issue #${created.data.number}: ${title}`);
-                return;
+                core.info(
+                  `Created issue #${created.data.number} for ${fileIssue.file_key} (assigned to: ${assignees.join(", ") || "none"})`
+                );
+                continue;
               }
 
               if (
-                existingMarker &&
-                existingMarker.base === result.baseline_commit &&
-                existingMarker.head === result.upstream_head &&
-                existingMarker.fingerprint === result.fingerprint
+                existing.marker.base === result.baseline_commit &&
+                existing.marker.fingerprint === fileIssue.fingerprint
               ) {
-                core.info(`Tracking issue #${trackingIssue.number} already reflects ${baseShort}..${headShort}; skipping update.`);
-                return;
+                core.info(
+                  `Issue #${existing.issue.number} for ${fileIssue.file_key} is already up to date; skipping.`
+                );
+                continue;
               }
 
               await github.rest.issues.update({
                 owner,
                 repo,
-                issue_number: trackingIssue.number,
-                title,
-                body: report,
+                issue_number: existing.issue.number,
+                title: fileIssue.title,
+                body: fileIssue.body,
+                assignees,
               });
-
-              const fileBullets = result.impacted_overrides
-                .map((item) => `- \`${item.path}\` (\`${item.status}\`)`)
-                .join("\n");
               await github.rest.issues.createComment({
                 owner,
                 repo,
-                issue_number: trackingIssue.number,
+                issue_number: existing.issue.number,
                 body:
-                  `Updated upstream delta detected up to \`${headShort}\` (from baseline \`${baseShort}\`).\n\n` +
-                  `Impacted 1:1 files:\n${fileBullets}\n\n` +
-                  `The issue body above has been refreshed with the latest diffs.`,
+                  `New upstream changes detected for \`${fileIssue.file_key}\` up to \`${headShort}\` ` +
+                  `(from baseline \`${baseShort}\`). The issue body above has been updated with the latest diff.`,
               });
-              core.info(`Updated tracking issue #${trackingIssue.number} for ${baseShort}..${headShort}.`);
-              return;
+              core.info(`Updated issue #${existing.issue.number} for ${fileIssue.file_key} (${baseShort}..${headShort}).`);
             }
 
-            if (
-              trackingIssue &&
-              existingMarker &&
-              existingMarker.base !== result.baseline_commit &&
-              !baselineOverride
-            ) {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: trackingIssue.number,
-                body:
-                  `Baseline updated to \`${baseShort}\` and no further 1:1 changes remain in \`${result.watched_dir}/\` ` +
-                  `up to upstream \`${headShort}\`. Closing this tracking issue.`,
-              });
-              await github.rest.issues.update({
-                owner,
-                repo,
-                issue_number: trackingIssue.number,
-                state: "closed",
-              });
-              core.info(`Closed resolved tracking issue #${trackingIssue.number}.`);
-              return;
+            if (!baselineOverride) {
+              for (const [fileKey, { issue, marker }] of openByFile.entries()) {
+                if (!activeKeys.has(fileKey) && marker.base !== result.baseline_commit) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body:
+                      `Baseline updated to \`${baseShort}\` and no further upstream changes remain for \`${fileKey}\` ` +
+                      `up to \`${headShort}\`. Closing this issue.`,
+                  });
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    state: "closed",
+                  });
+                  core.info(`Closed resolved issue #${issue.number} for ${fileKey}.`);
+                }
+              }
             }
 
-            core.info("No impacted 1:1 upstream changes detected; no issue action needed.");
+            if (fileIssues.length === 0) {
+              core.info("No impacted 1:1 upstream changes detected.");
+            }

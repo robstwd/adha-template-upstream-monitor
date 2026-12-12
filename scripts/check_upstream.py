@@ -38,6 +38,7 @@ class SyncConfig:
     downstream_branch: str
     watched_dir: str
     issue_label: str = "upstream-sync"
+    issue_assignees: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,19 @@ class OtherUpstreamChange:
     raw_status: str
 
 
+@dataclass(frozen=True)
+class FileIssue:
+    """Per-file GitHub Issue payload for an impacted downstream 1:1 override."""
+
+    file_key: str
+    path: str
+    old_path: str | None
+    status: str
+    fingerprint: str
+    title: str
+    body: str
+
+
 @dataclass
 class AnalysisResult:
     """Structured result of comparing downstream overrides against upstream delta."""
@@ -109,6 +123,8 @@ class AnalysisResult:
     local_only_files: list[str]
     impacted_overrides: list[ImpactedOverride]
     other_includes_changes: list[OtherUpstreamChange]
+    issue_assignees: list[str] = field(default_factory=list)
+    file_issues: list[FileIssue] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -144,6 +160,19 @@ def run_git(repo_path: Path | None, args: list[str], text: bool = True) -> subpr
     return result
 
 
+def _parse_assignees(raw: Any) -> tuple[str, ...]:
+    """Normalize `issue_assignees` config value (list or single string) to a tuple."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, list):
+        items = [str(item) for item in raw]
+    else:
+        raise ValueError("Config 'issue_assignees' must be a list of GitHub usernames or a string.")
+    return tuple(item.strip() for item in items if item and item.strip())
+
+
 def load_config(config_path: Path, baseline_override: str | None = None) -> SyncConfig:
     """Load monitoring configuration from JSON with optional baseline override."""
     data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -162,6 +191,7 @@ def load_config(config_path: Path, baseline_override: str | None = None) -> Sync
         downstream_branch=str(data.get("downstream_branch", "main")).strip(),
         watched_dir=watched_dir,
         issue_label=str(data.get("issue_label", "upstream-sync")).strip() or "upstream-sync",
+        issue_assignees=_parse_assignees(data.get("issue_assignees")),
     )
 
 
@@ -295,11 +325,29 @@ def _git_diff_for_paths(
 
 
 def _compute_fingerprint(baseline: str, head: str, impacted: list[ImpactedOverride]) -> str:
-    """Compute a deterministic 12-char digest for deduplicating issue notifications."""
+    """Compute a deterministic 12-char digest for deduplicating summary reports."""
     payload = [
         baseline,
         head,
         [[item.path, item.old_path or "", item.raw_status] for item in impacted],
+    ]
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:12]
+
+
+def _compute_file_fingerprint(baseline: str, file_key: str, item: ImpactedOverride) -> str:
+    """Compute a deterministic 12-char digest for a single file's delta since baseline.
+
+    Excludes `upstream_head` so unrelated upstream commits advancing HEAD do not
+    trigger noisy updates on an already-open per-file issue.
+    """
+    payload = [
+        baseline,
+        file_key,
+        item.path,
+        item.old_path or "",
+        item.raw_status,
+        [commit.sha for commit in item.commits],
     ]
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:12]
@@ -407,7 +455,7 @@ def analyze_upstream_delta(
         else "self"
     )
 
-    return AnalysisResult(
+    result = AnalysisResult(
         upstream_repo=config.upstream_repo,
         upstream_branch=config.upstream_branch,
         downstream_source=resolved_downstream,
@@ -422,8 +470,35 @@ def analyze_upstream_delta(
         local_only_files=local_only_files,
         impacted_overrides=impacted_overrides,
         other_includes_changes=other_includes_changes,
+        issue_assignees=list(config.issue_assignees),
         warnings=warnings,
     )
+
+    base_short = baseline_sha[:7]
+    head_short = head_sha[:7]
+    file_issues: list[FileIssue] = []
+    for item in impacted_overrides:
+        file_key = item.old_path if (item.old_path and item.old_path in tracked_set) else item.path
+        file_fp = _compute_file_fingerprint(baseline_sha, file_key, item)
+        if item.old_path:
+            title = f"Upstream update: {item.old_path} -> {item.path} ({item.status}) — {base_short}..{head_short}"
+        else:
+            title = f"Upstream update: {item.path} ({item.status}) — {base_short}..{head_short}"
+        body = render_file_issue_markdown(result, item, file_key, file_fp)
+        file_issues.append(
+            FileIssue(
+                file_key=file_key,
+                path=item.path,
+                old_path=item.old_path,
+                status=item.status,
+                fingerprint=file_fp,
+                title=title,
+                body=body,
+            )
+        )
+    file_issues.sort(key=lambda issue: issue.file_key)
+    result.file_issues = file_issues
+    return result
 
 
 def _github_compare_url(repo: str, base: str, head: str) -> str:
@@ -444,6 +519,136 @@ def _format_line_stats(item: ImpactedOverride) -> str:
     if item.additions is None or item.deletions is None:
         return "n/a"
     return f"+{item.additions} / -{item.deletions}"
+
+
+def _enforce_max_chars(
+    report: str,
+    marker: str,
+    max_total_chars: int,
+    compare_url: str,
+) -> str:
+    """Truncate Markdown cleanly while preserving the leading HTML marker."""
+    if len(report) <= max_total_chars:
+        return report
+    truncation_notice = (
+        f"\n\n---\n\n> **Report truncated** to stay within GitHub limits ({max_total_chars} chars). "
+        f"View the complete upstream diff on GitHub: {compare_url}\n"
+    )
+    budget = max(len(marker) + 1, max_total_chars - len(truncation_notice))
+    trimmed = report[:budget].rstrip()
+    if not trimmed.startswith(marker):
+        trimmed = marker + "\n" + trimmed
+    return trimmed[:budget].rstrip() + truncation_notice
+
+
+def _format_diff_block(
+    diff: str,
+    file_path: str,
+    max_diff_chars: int,
+    compare_url: str,
+    collapsible_threshold_lines: int | None = 0,
+) -> list[str]:
+    """Format a unified diff block, optionally collapsing long diffs in <details>."""
+    diff_body = diff.rstrip()
+    if not diff_body:
+        diff_body = "(No textual diff available)"
+    elif len(diff_body) > max_diff_chars:
+        diff_body = (
+            diff_body[:max_diff_chars].rstrip()
+            + f"\n... [diff truncated at {max_diff_chars} characters; see full compare: {compare_url}]"
+        )
+
+    line_count = len(diff_body.splitlines())
+    collapse = collapsible_threshold_lines is not None and line_count > collapsible_threshold_lines
+    fenced = ["```diff", diff_body, "```"]
+    if not collapse:
+        return [*fenced, ""]
+    return [
+        "<details>",
+        f"<summary>Unified diff for <code>{file_path}</code></summary>",
+        "",
+        *fenced,
+        "",
+        "</details>",
+        "",
+    ]
+
+
+def render_file_issue_markdown(
+    result: AnalysisResult,
+    item: ImpactedOverride,
+    file_key: str,
+    file_fingerprint: str,
+    max_diff_chars: int = 50000,
+    max_total_chars: int = 60000,
+) -> str:
+    """Render a dedicated Markdown issue body for a single impacted 1:1 file."""
+    marker = (
+        f"<!-- upstream-sync:file={file_key}:base={result.baseline_commit}"
+        f":head={result.upstream_head}:fingerprint={file_fingerprint} -->"
+    )
+    base_short = result.baseline_commit[:7]
+    head_short = result.upstream_head[:7]
+    compare_url = _github_compare_url(result.upstream_repo, result.baseline_commit, result.upstream_head)
+
+    file_display = f"`{item.old_path}` -> `{item.path}`" if item.old_path else f"`{item.path}`"
+    upstream_file_link = (
+        f"[view at base `{base_short}`]({_github_blob_url(result.upstream_repo, result.baseline_commit, item.old_path or item.path)})"
+        if item.status == "deleted"
+        else f"[view at `{head_short}`]({_github_blob_url(result.upstream_repo, result.upstream_head, item.path)})"
+    )
+
+    lines: list[str] = [
+        marker,
+        f"## Upstream Change Detected: `{file_key}`",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| Target file | {file_display} |",
+        f"| Upstream change | `{item.status}` ({item.raw_status}) |",
+        f"| Line stats | {_format_line_stats(item)} |",
+        f"| Upstream | [`{result.upstream_repo}`](https://github.com/{result.upstream_repo}) (`{result.upstream_branch}`) |",
+        f"| Downstream | `{result.downstream_source}` |",
+        f"| Baseline commit | [`{base_short}`]({_github_commit_url(result.upstream_repo, result.baseline_commit)}) (`{result.baseline_commit}`) |",
+        f"| Upstream HEAD | [`{head_short}`]({_github_commit_url(result.upstream_repo, result.upstream_head)}) ([compare]({compare_url})) |",
+        f"| Upstream file | {upstream_file_link} |",
+        "",
+    ]
+
+    if item.commits:
+        lines.extend(["### Upstream Commits", ""])
+        for commit in item.commits:
+            commit_url = _github_commit_url(result.upstream_repo, commit.sha)
+            lines.append(f"- [`{commit.short_sha}`]({commit_url}) ({commit.date}, {commit.author}): {commit.subject}")
+        lines.append("")
+
+    lines.extend(["### Unified Diff", ""])
+    lines.extend(
+        _format_diff_block(
+            item.diff,
+            item.path,
+            max_diff_chars=max_diff_chars,
+            compare_url=compare_url,
+            collapsible_threshold_lines=150,
+        )
+    )
+
+    lines.extend(
+        [
+            "### After Reconciling",
+            "",
+            "Once this file's upstream changes have been reviewed and incorporated into the downstream template, "
+            "update `baseline_commit` in `.github/upstream-sync.json` to:",
+            "",
+            "```json",
+            f'"baseline_commit": "{result.upstream_head}"',
+            "```",
+            "",
+        ]
+    )
+
+    report = "\n".join(lines).rstrip() + "\n"
+    return _enforce_max_chars(report, marker, max_total_chars, compare_url)
 
 
 def render_markdown(
@@ -525,27 +730,14 @@ def render_markdown(
                     lines.append(f"- [`{commit.short_sha}`]({commit_url}) ({commit.date}, {commit.author}): {commit.subject}")
                 lines.append("")
 
-            diff_body = item.diff.rstrip()
-            if not diff_body:
-                diff_body = "(No textual diff available)"
-            elif len(diff_body) > max_diff_chars:
-                diff_body = (
-                    diff_body[:max_diff_chars].rstrip()
-                    + f"\n... [diff truncated at {max_diff_chars} characters; see full compare: {compare_url}]"
-                )
-
             lines.extend(
-                [
-                    "<details>",
-                    f"<summary>Unified diff for <code>{item.path}</code></summary>",
-                    "",
-                    "```diff",
-                    diff_body,
-                    "```",
-                    "",
-                    "</details>",
-                    "",
-                ]
+                _format_diff_block(
+                    item.diff,
+                    item.path,
+                    max_diff_chars=max_diff_chars,
+                    compare_url=compare_url,
+                    collapsible_threshold_lines=0,
+                )
             )
 
         lines.extend(
@@ -612,17 +804,7 @@ def render_markdown(
         lines.extend(["", "</details>", ""])
 
     report = "\n".join(lines).rstrip() + "\n"
-    if len(report) > max_total_chars:
-        truncation_notice = (
-            f"\n\n---\n\n> **Report truncated** to stay within GitHub limits ({max_total_chars} chars). "
-            f"View the complete upstream diff on GitHub: {compare_url}\n"
-        )
-        budget = max(len(marker) + 1, max_total_chars - len(truncation_notice))
-        report = report[:budget].rstrip()
-        if not report.startswith(marker):
-            report = marker + "\n" + report
-        report = report[:budget].rstrip() + truncation_notice
-    return report
+    return _enforce_max_chars(report, marker, max_total_chars, compare_url)
 
 
 def _clone_repo(repo_slug: str, branch: str, dest: Path, shallow: bool = False) -> Path:
