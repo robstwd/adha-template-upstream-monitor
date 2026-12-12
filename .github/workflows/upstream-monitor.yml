@@ -1,0 +1,190 @@
+name: Monitor Upstream HL7 IG Template
+
+on:
+  schedule:
+    # Monday 08:00 AEST / 09:00 AEDT
+    - cron: "0 22 * * 0"
+  workflow_dispatch:
+    inputs:
+      baseline_commit:
+        description: "Optional upstream commit SHA override (defaults to .github/upstream-sync.json)"
+        required: false
+        type: string
+      dry_run:
+        description: "Generate job summary and artifacts only; skip creating/updating GitHub Issues"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout monitor repository
+        uses: actions/checkout@v4
+
+      - name: Check upstream template changes
+        env:
+          INPUT_BASELINE: ${{ inputs.baseline_commit }}
+        run: |
+          args=(
+            --config .github/upstream-sync.json
+            --report-out upstream-report.md
+            --json-out upstream-result.json
+          )
+          if [ -n "$INPUT_BASELINE" ]; then
+            args+=(--baseline "$INPUT_BASELINE")
+          fi
+          python3 scripts/check_upstream.py "${args[@]}"
+
+      - name: Publish job summary
+        run: cat upstream-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload upstream sync artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-sync-report
+          path: |
+            upstream-report.md
+            upstream-result.json
+          retention-days: 30
+
+      - name: Create or update tracking issue
+        if: ${{ !inputs.dry_run }}
+        uses: actions/github-script@v7
+        env:
+          INPUT_BASELINE: ${{ inputs.baseline_commit }}
+        with:
+          script: |
+            const fs = require("fs");
+
+            const result = JSON.parse(fs.readFileSync("upstream-result.json", "utf8"));
+            const report = fs.readFileSync("upstream-report.md", "utf8");
+            const labelName = result.issue_label || "upstream-sync";
+            const { owner, repo } = context.repo;
+
+            // Ensure tracking label exists before querying or creating issues.
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: labelName });
+            } catch (err) {
+              if (err.status === 404) {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name: labelName,
+                  color: "0e8a16",
+                  description: "Automated upstream HL7 IG template drift notifications",
+                });
+              } else {
+                throw err;
+              }
+            }
+
+            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: "open",
+              labels: labelName,
+              sort: "updated",
+              direction: "desc",
+              per_page: 50,
+            });
+            const trackingIssue = openIssues.find((issue) => !issue.pull_request);
+
+            const markerRegex = /<!--\s*upstream-sync:base=([0-9a-f]+):head=([0-9a-f]+):fingerprint=([0-9a-f]+)\s*-->/i;
+            const existingMatch = trackingIssue && trackingIssue.body ? trackingIssue.body.match(markerRegex) : null;
+            const existingMarker = existingMatch
+              ? {
+                  base: existingMatch[1],
+                  head: existingMatch[2],
+                  fingerprint: existingMatch[3],
+                }
+              : null;
+
+            const baseShort = result.baseline_commit.slice(0, 7);
+            const headShort = result.upstream_head.slice(0, 7);
+            const baselineOverride = (process.env.INPUT_BASELINE || "").trim();
+
+            if (result.has_changes) {
+              const count = result.impacted_overrides.length;
+              const title = `Upstream template updates detected (${count} file(s) in ${result.watched_dir}/) — ${baseShort}..${headShort}`;
+
+              if (!trackingIssue) {
+                const created = await github.rest.issues.create({
+                  owner,
+                  repo,
+                  title,
+                  body: report,
+                  labels: [labelName],
+                });
+                core.info(`Created tracking issue #${created.data.number}: ${title}`);
+                return;
+              }
+
+              if (
+                existingMarker &&
+                existingMarker.base === result.baseline_commit &&
+                existingMarker.head === result.upstream_head &&
+                existingMarker.fingerprint === result.fingerprint
+              ) {
+                core.info(`Tracking issue #${trackingIssue.number} already reflects ${baseShort}..${headShort}; skipping update.`);
+                return;
+              }
+
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: trackingIssue.number,
+                title,
+                body: report,
+              });
+
+              const fileBullets = result.impacted_overrides
+                .map((item) => `- \`${item.path}\` (\`${item.status}\`)`)
+                .join("\n");
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: trackingIssue.number,
+                body:
+                  `Updated upstream delta detected up to \`${headShort}\` (from baseline \`${baseShort}\`).\n\n` +
+                  `Impacted 1:1 files:\n${fileBullets}\n\n` +
+                  `The issue body above has been refreshed with the latest diffs.`,
+              });
+              core.info(`Updated tracking issue #${trackingIssue.number} for ${baseShort}..${headShort}.`);
+              return;
+            }
+
+            if (
+              trackingIssue &&
+              existingMarker &&
+              existingMarker.base !== result.baseline_commit &&
+              !baselineOverride
+            ) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: trackingIssue.number,
+                body:
+                  `Baseline updated to \`${baseShort}\` and no further 1:1 changes remain in \`${result.watched_dir}/\` ` +
+                  `up to upstream \`${headShort}\`. Closing this tracking issue.`,
+              });
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: trackingIssue.number,
+                state: "closed",
+              });
+              core.info(`Closed resolved tracking issue #${trackingIssue.number}.`);
+              return;
+            }
+
+            core.info("No impacted 1:1 upstream changes detected; no issue action needed.");

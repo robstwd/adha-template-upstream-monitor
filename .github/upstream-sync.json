@@ -1,0 +1,9 @@
+{
+  "upstream_repo": "HL7/ig-template-base2",
+  "upstream_branch": "main",
+  "baseline_commit": "277831234d34254526a433fe91b8bc1a6c7c62a6",
+  "downstream_repo": "AuDigitalHealth/adha-template-base",
+  "downstream_branch": "main",
+  "watched_dir": "includes",
+  "issue_label": "upstream-sync"
+}
