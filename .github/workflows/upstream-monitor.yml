@@ -2,8 +2,8 @@ name: Monitor Upstream HL7 IG Template
 
 on:
   schedule:
-    # Monday 08:00 AEST / 09:00 AEDT
-    - cron: "0 22 * * 0"
+    # Midnight every night Brisbane time (AEST UTC+10)
+    - cron: "0 14 * * *"
   workflow_dispatch:
     inputs:
       baseline_commit:
